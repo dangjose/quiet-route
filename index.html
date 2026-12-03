@@ -118,6 +118,15 @@
   }
   .pin.a { background: #17463a; }
   .pin.b { background: #b23a2e; }
+  .pin.p { background: #2b5fa8; }
+  .check { display: flex; align-items: center; gap: 8px; text-transform: none; letter-spacing: 0; font-size: 0.95rem; font-weight: 400; color: var(--ink); cursor: pointer; }
+  .check input { width: 20px; height: 20px; margin: 0; accent-color: var(--accent); }
+  .loops { display: flex; flex-direction: column; gap: 8px; }
+  .loops ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+  .loops li button { width: 100%; text-align: left; font-weight: 400; }
+  .loops li button[aria-pressed="true"] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+  .loops strong, .loops small { display: block; }
+  .loops small { color: var(--muted); font-size: 0.85rem; }
   .saved { border: 1px solid var(--line); border-radius: 12px; background: var(--surface); padding: 4px 12px; }
   .saved summary { cursor: pointer; font-weight: 700; padding: 8px 0; }
   .saved ul { list-style: none; margin: 0; padding: 0 0 6px; display: flex; flex-direction: column; }
@@ -148,7 +157,7 @@
 <main class="panel">
   <header>
     <h1>Quiet Route</h1>
-    <p class="sub">Finds a route on bike paths first, then sends it to Komoot, OsmAnd or Google Maps.</p>
+    <p class="sub">Finds routes and loops on bike paths first, then sends them to Komoot, OsmAnd or Google Maps.</p>
   </header>
 
   <section id="setup" class="setup" hidden>
@@ -157,12 +166,19 @@
       <input id="ors-key" type="password" autocomplete="off" spellcheck="false" placeholder="Paste your key">
       <button id="save-key" type="button" class="primary">Save</button>
     </div>
-    <p class="hint">Get a free key at openrouteservice.org: sign up, then copy the key from your dashboard. It's saved only on this device.</p>
+    <p class="hint">Get a free key at account.heigit.org (openrouteservice): sign up, then copy the key from your dashboard. It's saved only on this device.</p>
   </section>
+
+  <div class="seg" role="radiogroup" aria-label="What to find">
+    <input type="radio" name="mode" id="m-route" value="route" checked>
+    <label for="m-route">A to B<small>Route between two places</small></label>
+    <input type="radio" name="mode" id="m-loop" value="loop">
+    <label for="m-loop">Loop<small>Ride a set distance</small></label>
+  </div>
 
   <form id="plan" class="field-group" autocomplete="off" style="display:flex;flex-direction:column;gap:14px">
     <div class="field">
-      <label for="from">From</label>
+      <label for="from" id="from-label">From</label>
       <div class="row">
         <input id="from" type="search" enterkeyhint="search" placeholder="Search, or tap the map">
         <button id="locate" type="button" class="ghost">My location</button>
@@ -170,13 +186,19 @@
       <ul class="results" id="from-results" hidden></ul>
     </div>
 
-    <div class="field">
+    <div class="field" id="to-field">
       <label for="to">To</label>
       <input id="to" type="search" enterkeyhint="search" placeholder="Search, or tap the map">
       <ul class="results" id="to-results" hidden></ul>
     </div>
 
-    <fieldset>
+    <div class="field" id="loop-fields" hidden>
+      <label for="loop-km">Distance: <output id="loop-km-out" for="loop-km">25</output> km</label>
+      <input id="loop-km" type="range" min="5" max="100" step="5" value="25">
+      <label class="check"><input id="loop-park" type="checkbox" checked> Start from a car park on the loop</label>
+    </div>
+
+    <fieldset id="style-field">
       <legend>Route style</legend>
       <div class="seg">
         <input type="radio" name="profile" id="p-trails" value="trails" checked>
@@ -196,6 +218,11 @@
 
   <p id="status" role="status"></p>
 
+  <section id="loops" class="loops" hidden>
+    <ul id="loop-list"></ul>
+    <button id="more-loops" type="button">Find more loops</button>
+  </section>
+
   <section id="result" class="result" hidden>
     <div class="stats">
       <div><b id="dist">–</b><span>km</span></div>
@@ -206,6 +233,7 @@
     <ul class="legend" id="legend"></ul>
 
     <button id="gpx" type="button" class="primary big">Send to Komoot / OsmAnd</button>
+    <a id="drive" class="btn big" href="#" target="_blank" rel="noopener" hidden>Drive to the car park</a>
     <a id="gmaps" class="btn big" href="#" target="_blank" rel="noopener">Open in Google Maps</a>
     <div class="row wrap">
       <button id="save" type="button">Save route</button>
@@ -264,17 +292,7 @@ function processRoute(feature) {
     const c = WAYTYPE_CLASS[code] || "quiet";
     for (let i = from + 1; i <= to && i < coords.length; i++) cls[i] = c;
   }
-  const cum = [0];
-  for (let i = 1; i < coords.length; i++) cum[i] = cum[i - 1] + haversine(coords[i - 1], coords[i]);
-  const runs = [];
-  for (let i = 1; i < coords.length; i++) {
-    const last = runs[runs.length - 1];
-    if (last && last.cls === cls[i]) last.end = i;
-    else runs.push({ cls: cls[i], start: i - 1, end: i });
-  }
-  for (const r of runs) r.len = cum[r.end] - cum[r.start];
-  const totals = { path: 0, quiet: 0, road: 0, main: 0 };
-  for (const r of runs) totals[r.cls] += r.len;
+  const { cum, runs, totals } = summarise(coords, cls);
   // Unpaved stretches as [start, end] distances along the route, joining neighbours.
   const unpavedStretches = [];
   const surfaces = (feature.properties.extras && feature.properties.extras.surface) || { values: [] };
@@ -287,27 +305,189 @@ function processRoute(feature) {
   }
   const unpaved = unpavedStretches.reduce((sum, [a, b]) => sum + b - a, 0);
   const summary = feature.properties.summary || {};
-  return { coords, cum, runs, totals, unpaved, unpavedStretches, total: cum[cum.length - 1], seconds: summary.duration || 0 };
+  return { coords, cum, runs, totals, unpaved, unpavedStretches, total: cum[cum.length - 1], seconds: summary.duration || 0, via: mainNames(feature) };
 }
 
-// Higher is better: rewards paths, punishes main roads and unpaved surfaces hard
-// (this is set up for a road bike), and marks down detours.
-function scoreRoute(r, shortest) {
+// Distances, runs of one class and totals for a line where cls[i] is the class
+// of the stretch ending at point i.
+function summarise(coords, cls) {
+  const cum = [0];
+  for (let i = 1; i < coords.length; i++) cum[i] = cum[i - 1] + haversine(coords[i - 1], coords[i]);
+  const runs = [];
+  for (let i = 1; i < coords.length; i++) {
+    const last = runs[runs.length - 1];
+    if (last && last.cls === cls[i]) last.end = i;
+    else runs.push({ cls: cls[i], start: i - 1, end: i });
+  }
+  for (const r of runs) r.len = cum[r.end] - cum[r.start];
+  const totals = { path: 0, quiet: 0, road: 0, main: 0 };
+  for (const r of runs) totals[r.cls] += r.len;
+  return { coords, cum, runs, totals, total: cum[cum.length - 1] };
+}
+
+// The two longest named ways on the route (only when turn-by-turn steps were asked
+// for), with trails counted double so "Main Yarra Trail" beats the street to it.
+function mainNames(feature, max = 2) {
+  const byName = {};
+  for (const seg of feature.properties.segments || []) {
+    for (const s of seg.steps || []) {
+      if (!s.name || s.name === "-") continue;
+      byName[s.name] = (byName[s.name] || 0) + s.distance * (/trail|path|track|bikeway|rail/i.test(s.name) ? 2 : 1);
+    }
+  }
+  return Object.entries(byName).sort((a, b) => b[1] - a[1]).slice(0, max).map(([name]) => name);
+}
+
+// How the mix of ways scores: rewards paths, punishes main roads and unpaved surfaces
+// hard (this is set up for a road bike).
+function mixScore(r) {
   const t = r.totals;
-  return (t.path + 0.5 * t.quiet - 0.3 * t.road - 1.5 * t.main - 1.5 * r.unpaved) / r.total - 0.5 * (r.total / shortest - 1);
+  return (t.path + 0.5 * t.quiet - 0.3 * t.road - 1.5 * t.main - 1.5 * r.unpaved) / r.total;
 }
 
-// Best route first, dropping near-copies (same length and mix within 2%).
+// Higher is better: a good mix, marked down for detours.
+function scoreRoute(r, shortest) {
+  return mixScore(r) - 0.5 * (r.total / shortest - 1);
+}
+
+// Loops: a good mix, marked down for missing the distance asked for and for riding
+// back over the same ground.
+function scoreLoop(r, target) {
+  return mixScore(r) - Math.abs(r.total / target - 1) - 0.3 * (r.retraced || 0) / r.total;
+}
+
+// Same length and mix within 2%.
+function nearCopy(a, b) {
+  return Math.abs(a.total - b.total) < 0.02 * b.total &&
+    Object.keys(b.totals).every(c => Math.abs(a.totals[c] / a.total - b.totals[c] / b.total) < 0.02);
+}
+
+function rankBy(routes, score) {
+  const sorted = routes.slice().sort((a, b) => score(b) - score(a));
+  const kept = [];
+  for (const r of sorted) if (!kept.some(k => nearCopy(k, r))) kept.push(r);
+  return kept;
+}
+
+// Best route first, dropping near-copies.
 function rankRoutes(routes) {
   const shortest = Math.min(...routes.map(r => r.total));
-  const sorted = routes.slice().sort((a, b) => scoreRoute(b, shortest) - scoreRoute(a, shortest));
-  const kept = [];
-  for (const r of sorted) {
-    const copy = kept.some(k => Math.abs(k.total - r.total) < 0.02 * r.total &&
-      Object.keys(r.totals).every(c => Math.abs(k.totals[c] / k.total - r.totals[c] / r.total) < 0.02));
-    if (!copy) kept.push(r);
+  return rankBy(routes, r => scoreRoute(r, shortest));
+}
+
+function rankLoops(loops, target) {
+  return rankBy(loops, r => scoreLoop(r, target));
+}
+
+// Metres of the route that run back over ground covered more than 300 m earlier,
+// checked every 20 m on a 15 m grid. Out-and-back stretches count; parallel paths
+// on either side of a creek mostly don't.
+function retraced(route, { step = 20, cell = 15, gap = 300 } = {}) {
+  const { coords, cum, total } = route;
+  const ky = 111320, kx = ky * Math.cos(coords[0][0] * Math.PI / 180);
+  const seen = new Map();
+  let back = 0, i = 1;
+  for (let d = 0; d <= total; d += step) {
+    while (i < cum.length - 1 && cum[i] < d) i++;
+    const t = Math.min(1, Math.max(0, (d - cum[i - 1]) / (cum[i] - cum[i - 1] || 1)));
+    const lat = coords[i - 1][0] + (coords[i][0] - coords[i - 1][0]) * t;
+    const lng = coords[i - 1][1] + (coords[i][1] - coords[i - 1][1]) * t;
+    const cx = Math.floor(lng * kx / cell), cy = Math.floor(lat * ky / cell);
+    let hit = false;
+    for (let dx = -1; dx <= 1 && !hit; dx++) {
+      for (let dy = -1; dy <= 1 && !hit; dy++) {
+        const first = seen.get(`${cx + dx},${cy + dy}`);
+        hit = first !== undefined && first < d - gap;
+      }
+    }
+    if (hit) back += step;
+    if (!seen.has(`${cx},${cy}`)) seen.set(`${cx},${cy}`, d);
   }
-  return kept;
+  return Math.min(back, total);
+}
+
+// The class of each point's stretch, as summarise() takes it.
+function pointClasses(route) {
+  const cls = new Array(route.coords.length).fill(route.runs.length ? route.runs[0].cls : "quiet");
+  for (const r of route.runs) for (let j = r.start + 1; j <= r.end; j++) cls[j] = r.cls;
+  return cls;
+}
+
+// Where p is closest to the route: on the stretch from point j-1 to j, a fraction t
+// along it, `dist` metres away. Measured to the stretch, not just its ends, because
+// straight paths have few points.
+function nearestOnRoute(route, p) {
+  const ky = 111320, kx = ky * Math.cos(p.lat * Math.PI / 180);
+  let best = { j: 1, t: 0, dist: Infinity };
+  for (let j = 1; j < route.coords.length; j++) {
+    const [aLat, aLng] = route.coords[j - 1], [bLat, bLng] = route.coords[j];
+    const ax = (aLng - p.lng) * kx, ay = (aLat - p.lat) * ky;
+    const dx = (bLng - aLng) * kx, dy = (bLat - aLat) * ky;
+    const len2 = dx * dx + dy * dy;
+    const t = len2 ? Math.min(1, Math.max(0, -(ax * dx + ay * dy) / len2)) : 0;
+    const dist = Math.hypot(ax + dx * t, ay + dy * t);
+    if (dist < best.dist) best = { j, t, dist };
+  }
+  return best;
+}
+
+// Make a loop start (and finish) at the point on it nearest p, e.g. a car park.
+function startLoopAt(route, p) {
+  const n = route.coords.length;
+  if (n < 3 || haversine(route.coords[0], route.coords[n - 1]) > 50) return route;
+  const { j, t } = nearestOnRoute(route, p);
+  let coords = route.coords, cls = pointClasses(route), i, shift;
+  if (t <= 0.02) { i = j - 1; shift = route.cum[j - 1]; }
+  else if (t >= 0.98) { i = j; shift = route.cum[j]; }
+  else {
+    // Add the exact nearest spot as a point, so the loop doesn't start up to a whole stretch away.
+    const [aLat, aLng] = coords[j - 1], [bLat, bLng] = coords[j];
+    coords = [...coords.slice(0, j), [aLat + (bLat - aLat) * t, aLng + (bLng - aLng) * t], ...coords.slice(j)];
+    cls = [...cls.slice(0, j), cls[j], ...cls.slice(j)];
+    i = j;
+    shift = route.cum[j - 1] + (route.cum[j] - route.cum[j - 1]) * t;
+  }
+  const last = coords.length - 1;
+  if (i === 0 || i === last) return route;
+  // New order: from the new start to the old end (which is back at the old start),
+  // then on round to the new start again.
+  const order = [];
+  for (let k = i; k <= last; k++) order.push(k);
+  for (let k = 1; k <= i; k++) order.push(k);
+  const out = summarise(order.map(k => coords[k]), order.map(k => cls[k]));
+  // Unpaved stretches move back by the same distance, splitting any that wrap past the old start.
+  const T = route.total, unpavedStretches = [];
+  for (const [a, b] of route.unpavedStretches) {
+    let a2 = a - shift, b2 = b - shift;
+    if (b2 <= 0) { a2 += T; b2 += T; }
+    if (a2 < 0) unpavedStretches.push([0, b2], [a2 + T, T]);
+    else unpavedStretches.push([a2, b2]);
+  }
+  unpavedStretches.sort((x, y) => x[0] - y[0]);
+  return { ...route, ...out, unpavedStretches };
+}
+
+// Car parks within 150 m of the loop, best first: closest to the loop, next to a bike
+// path, free, named, and not too far from where you asked to ride. Names that sound
+// private (staff, customers…) are left out.
+function rankCarParks(route, parks, centre, maxDist = 150) {
+  const cls = pointClasses(route);
+  return parks
+    .filter(p => !/staff|private|customer|resident|patient|permit|loading|employee|visitor only/i.test(p.name || ""))
+    .map(p => { const near = nearestOnRoute(route, p); return { ...p, dist: near.dist, onPath: cls[near.j] === "path" }; })
+    .filter(p => p.dist <= maxDist)
+    .map(p => ({
+      p,
+      score: -p.dist / 100 + (p.onPath ? 0.5 : 0) + (p.name ? 0.4 : 0) +
+        (p.fee === "no" ? 0.4 : p.fee === "yes" ? -0.4 : 0) - (centre ? haversine([centre.lat, centre.lng], [p.lat, p.lng]) / 5000 : 0),
+    }))
+    .sort((a, b) => b.score - a.score)
+    .map(({ p }) => p);
+}
+
+// "Dights Falls Carpark (free)".
+function parkLabel(p) {
+  return (p.name || "Car park") + (p.fee === "no" ? " (free)" : p.fee === "yes" ? " (paid)" : "");
 }
 
 // Stretches a road bike should steer around: main roads over 150 m and unpaved over 100 m.
@@ -426,7 +606,10 @@ function unpackRoute(packed) {
 
 // "Parkville to Brunswick", with " (2)" and so on added if that name is taken.
 function uniqueRouteName(fromName, toName, takenNames) {
-  const base = `${fromName} to ${toName}`;
+  return uniqueName(`${fromName} to ${toName}`, takenNames);
+}
+
+function uniqueName(base, takenNames) {
   let name = base;
   for (let n = 2; takenNames.includes(name); n++) name = `${base} (${n})`;
   return name;
@@ -443,6 +626,11 @@ function googleMapsUrl(destination, stops) {
   const params = new URLSearchParams({ api: "1", destination: fmt(destination), travelmode: "bicycling" });
   if (stops.length) params.set("waypoints", stops.map(fmt).join("|"));
   return "https://www.google.com/maps/dir/?" + params.toString();
+}
+
+// Google Maps driving directions to a point (a car park).
+function driveUrl(p) {
+  return `https://www.google.com/maps/dir/?api=1&destination=${p.lat.toFixed(6)},${p.lng.toFixed(6)}&travelmode=driving`;
 }
 
 function toGpx(route, name) {
@@ -463,7 +651,7 @@ const store = {
   set(k, v) { try { localStorage.setItem("qr." + k, JSON.stringify(v)); } catch {} },
 };
 
-const state = { from: null, to: null, alt: 0, routes: [], route: null, stops: [] };
+const state = { mode: "route", from: null, to: null, alt: 0, routes: [], route: null, stops: [], loops: [], loopQuery: null };
 
 const savedView = store.get("view", null);
 const map = L.map("map", { worldCopyJump: true }).setView(savedView ? savedView.c : [20, 0], savedView ? savedView.z : 2);
@@ -498,10 +686,15 @@ function setPoint(which, latlng, label, name = null) {
 }
 
 function maybeRoute() {
-  if (state.from && state.to) { state.alt = 0; findRoute(); }
+  if (state.mode === "route" && state.from && state.to) { state.alt = 0; findRoute(); }
 }
 
 map.on("click", e => {
+  if (state.mode === "loop") {
+    setPoint("from", e.latlng, "Pin on map");
+    setStatus(`Tap Find loops for ${$("loop-km").value} km loops near here.`);
+    return;
+  }
   if (!state.from) setPoint("from", e.latlng, "Pin on map");
   else setPoint("to", e.latlng, "Pin on map");
   if (!state.to) setStatus("Now tap or search for your destination.");
@@ -585,7 +778,7 @@ function renderPlaces(which, places) {
 function choosePlace(which, place) {
   $(which + "-results").hidden = true;
   setPoint(which, place, place.short, place.name);
-  if (!state.from || !state.to) map.setView([place.lat, place.lng], 15);
+  if (state.mode === "loop" || !state.from || !state.to) map.setView([place.lat, place.lng], state.mode === "loop" ? 13 : 15);
   maybeRoute();
 }
 
@@ -635,6 +828,10 @@ function locate(silent) {
       const ll = { lat: pos.coords.latitude, lng: pos.coords.longitude };
       state.here = ll;
       setPoint("from", ll, "My location");
+      if (state.mode === "loop") {
+        if (!state.route) { map.setView([ll.lat, ll.lng], 13); setStatus("Pick a distance, then tap Find loops."); }
+        return;
+      }
       if (!state.to) map.setView([ll.lat, ll.lng], 15);
       setStatus(state.to ? "" : "Now tap or search for your destination.");
       maybeRoute();
@@ -647,21 +844,58 @@ $("locate").addEventListener("click", () => locate(false));
 
 $("plan").addEventListener("submit", async e => {
   e.preventDefault();
-  for (const which of ["from", "to"]) {
+  for (const which of state.mode === "loop" ? ["from"] : ["from", "to"]) {
     if (!state[which] && $(which).value.trim()) {
       clearTimeout(timers[which]);
       const places = await suggest(which);
       if (places.length) { $(which + "-results").hidden = true; setPoint(which, places[0], places[0].short, places[0].name); }
     }
   }
+  if (state.mode === "loop") {
+    if (!state.from) { setStatus("Search for a place to ride near, or tap the map.", true); return; }
+    findLoops();
+    return;
+  }
   if (!state.from || !state.to) { setStatus("Set both a start and a destination first.", true); return; }
   state.alt = 0;
   findRoute();
 });
 
+// --- A to B or Loop ---
+function setMode(mode) {
+  state.mode = mode;
+  store.set("mode", mode);
+  $("m-" + mode).checked = true;
+  const loop = mode === "loop";
+  $("to-field").hidden = $("style-field").hidden = loop;
+  $("loop-fields").hidden = !loop;
+  $("from-label").textContent = loop ? "Ride near" : "From";
+  $("go").textContent = loop ? "Find loops" : "Find route";
+  $("alt").textContent = loop ? "Try another loop" : "Try another route";
+  if (markers.to) { if (loop) markers.to.remove(); else markers.to.addTo(map); }
+  // Start fresh: results from the other mode don't apply.
+  requestId++;
+  $("go").disabled = $("alt").disabled = $("more-loops").disabled = false;
+  state.route = null;
+  state.parkNote = "";
+  state.routes = [];
+  routeLayer.clearLayers();
+  stopLayer.clearLayers();
+  $("result").hidden = $("loops").hidden = $("drive").hidden = true;
+  if (loop) setStatus(state.from ? "Pick a distance, then tap Find loops." : "Search for a place to ride near, or tap the map.");
+  else setStatus(state.to ? "" : "Search for places or tap the map to set start and destination.");
+}
+for (const r of document.querySelectorAll('input[name="mode"]')) r.addEventListener("change", () => setMode(r.value));
+
+$("loop-km").value = store.get("loopKm", 25);
+$("loop-km-out").value = $("loop-km").value;
+$("loop-km").addEventListener("input", () => { $("loop-km-out").value = $("loop-km").value; store.set("loopKm", +$("loop-km").value); });
+$("loop-park").checked = store.get("loopPark", true);
+$("loop-park").addEventListener("change", () => store.set("loopPark", $("loop-park").checked));
+
 const profile = () => document.querySelector('input[name="profile"]:checked').value;
 for (const r of document.querySelectorAll('input[name="profile"]')) {
-  r.addEventListener("change", () => { store.set("profile", profile()); if (state.route) { state.alt = 0; findRoute(); } });
+  r.addEventListener("change", () => { store.set("profile", profile()); if (state.route && state.mode === "route") { state.alt = 0; findRoute(); } });
 }
 const savedProfile = store.get("profile", "recommended");
 if ($("p-" + savedProfile)) $("p-" + savedProfile).checked = true;
@@ -685,13 +919,17 @@ $("save-key").addEventListener("click", () => {
   store.set("orsKey", key);
   $("ors-key").value = "";
   showSetup(false);
-  setStatus("Key saved.");
+  setStatus(state.mode === "loop" ? "Key saved. Tap Find loops." : "Key saved.");
   maybeRoute();
 });
 $("change-key").addEventListener("click", () => showSetup($("setup").hidden));
 
+// OpenRouteService moved from api.openrouteservice.org (switched off 24 Nov 2026); the same key works here.
+const ORS_URL = "https://api.heigit.org/openrouteservice/v2";
+const POI_URL = "https://api.heigit.org/openpoiservice/v0/pois";
+
 async function orsRoutes(key, orsProfile, body) {
-  const res = await fetch(`https://api.openrouteservice.org/v2/directions/${orsProfile}/geojson`, {
+  const res = await fetch(`${ORS_URL}/directions/${orsProfile}/geojson`, {
     method: "POST",
     headers: { Authorization: key, "Content-Type": "application/json", Accept: "application/geo+json, application/json" },
     body: JSON.stringify(body),
@@ -748,6 +986,139 @@ async function planRoutes(key, from, to, style, onProgress) {
   return rankRoutes(routes);
 }
 
+// Loops: OpenRouteService makes round trips of about the right length from one point;
+// each "seed" gives a different loop. Asked one after another to stay under the
+// free plan's per-minute limit.
+async function planLoops(key, centre, km, seeds, onProgress) {
+  const loops = [];
+  let lastErr = null;
+  for (const [n, seed] of seeds.entries()) {
+    onProgress(`Looking for ${km} km loops (${n + 1} of ${seeds.length})…`);
+    try {
+      const found = await orsRoutes(key, "cycling-regular", {
+        coordinates: [[centre.lng, centre.lat]],
+        preference: "recommended",
+        extra_info: ["waytype", "surface"],
+        instructions: true,
+        options: { avoid_features: ["steps"], round_trip: { length: km * 1000, points: 5, seed } },
+      });
+      for (const r of found) loops.push(Object.assign(r, { loop: true, retraced: retraced(r) }));
+    } catch (err) {
+      if (isFatal(err)) throw err;
+      lastErr = err;
+    }
+  }
+  if (!loops.length) throw lastErr || new Error("No loops found here. Try another spot or distance.");
+  return loops;
+}
+
+// Car parks within 200 m of a loop, from OpenRouteService's places search
+// (OpenStreetMap data). The loop is thinned to about 200 points to keep the request small.
+async function carParksNear(key, route) {
+  const step = Math.ceil(route.coords.length / 200);
+  const line = route.coords
+    .filter((_, i) => i % step === 0 || i === route.coords.length - 1)
+    .map(([lat, lng]) => [+lng.toFixed(5), +lat.toFixed(5)]);
+  const res = await fetch(POI_URL, {
+    method: "POST",
+    headers: { Authorization: key, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      request: "pois",
+      geometry: { geojson: { type: "LineString", coordinates: line }, buffer: 200 },
+      filters: { category_ids: [601] }, // 601 = parking
+      limit: 200,
+      sortby: "distance",
+    }),
+  });
+  if (!res.ok) throw new Error(`Car park search failed (${res.status})`);
+  const data = await res.json();
+  return (data.features || []).map(f => {
+    const tags = f.properties.osm_tags || {};
+    const fee = /^no$/i.test(tags.fee || "") ? "no" : /^yes/i.test(tags.fee || "") ? "yes" : null;
+    return { lat: f.geometry.coordinates[1], lng: f.geometry.coordinates[0], name: tags.name || null, fee };
+  });
+}
+
+// Start each loop at its best car park. Remembered on the loop, so "Find more loops"
+// doesn't search again for loops already shown.
+async function withCarParks(key, loops, centre) {
+  let failed = false;
+  const out = await Promise.all(loops.map(async r => {
+    if (r.parked === undefined) {
+      try {
+        const parks = rankCarParks(r, await carParksNear(key, r), centre);
+        r.parked = parks.length ? { ...startLoopAt(r, parks[0]), park: parks[0] } : null;
+      } catch {
+        failed = true;
+        return r;
+      }
+    }
+    return r.parked || r;
+  }));
+  return { loops: out, failed };
+}
+
+async function findLoops(more = false) {
+  const key = store.get("orsKey", "");
+  if (!key) { showSetup(true); setStatus("Add your OpenRouteService key to find loops.", true); return; }
+  const id = ++requestId;
+  if (!more) state.loopQuery = { centre: { ...state.from }, km: +$("loop-km").value, park: $("loop-park").checked, seed: 0, found: [] };
+  const q = state.loopQuery;
+  const seeds = [0, 1, 2, 3].map(n => q.seed + n);
+  q.seed += seeds.length;
+  $("go").disabled = $("more-loops").disabled = true;
+  try {
+    const found = await planLoops(key, q.centre, q.km, seeds, msg => { if (id === requestId) setStatus(msg); });
+    if (id !== requestId) return;
+    q.found = q.found.concat(found);
+    let loops = rankLoops(q.found, q.km * 1000).slice(0, 6);
+    let parkFailed = false;
+    if (q.park) {
+      setStatus("Looking for car parks on each loop…");
+      ({ loops, failed: parkFailed } = await withCarParks(key, loops, q.centre));
+      if (id !== requestId) return;
+    }
+    state.loops = loops;
+    state.parkNote = parkFailed ? "Couldn't search for car parks just now, so some loops start at your pin." : "";
+    state.routes = loops;
+    state.alt = 0;
+    renderLoops();
+    showRoute();
+  } catch (err) {
+    if (id !== requestId) return;
+    setStatus(err instanceof TypeError ? "Couldn't reach the route service. Check your connection." : err.message, true);
+  } finally {
+    if (id === requestId) $("go").disabled = $("more-loops").disabled = false;
+  }
+}
+$("more-loops").addEventListener("click", () => { if (state.loopQuery) findLoops(true); });
+
+function renderLoops() {
+  const ul = $("loop-list");
+  ul.innerHTML = "";
+  state.loops.forEach((r, i) => {
+    const li = document.createElement("li");
+    const b = document.createElement("button");
+    b.type = "button";
+    const title = document.createElement("strong");
+    title.textContent = r.via && r.via.length ? "Via " + r.via.join(", ") : `Loop ${i + 1}`;
+    const meta = document.createElement("small");
+    const parts = [
+      `${(r.total / 1000).toFixed(1)} km`,
+      `${Math.round(100 * r.totals.path / r.total)}% bike paths`,
+      `${Math.round(100 * r.totals.main / r.total)}% main roads`,
+    ];
+    if (r.unpaved > 50) parts.push(`${Math.round(100 * r.unpaved / r.total)}% unpaved`);
+    if (state.loopQuery.park) parts.push(r.park ? "Park: " + parkLabel(r.park) : "No car park on it");
+    meta.textContent = parts.join(" · ");
+    b.append(title, meta);
+    b.addEventListener("click", () => { state.alt = i; showRoute(); });
+    li.appendChild(b);
+    ul.appendChild(li);
+  });
+  $("loops").hidden = !state.loops.length;
+}
+
 let requestId = 0;
 async function findRoute() {
   const key = store.get("orsKey", "");
@@ -778,13 +1149,15 @@ function showRoute() {
   $("save").disabled = !!state.route.savedId;
   const r = state.route, n = state.routes.length;
   const parts = [];
-  if (n > 1) parts.push(`Route ${state.alt + 1} of ${n}${state.alt === 0 ? " (best match)" : ""}`);
+  if (n > 1) parts.push(`${r.loop ? "Loop" : "Route"} ${state.alt + 1} of ${n}${state.alt === 0 ? " (best match)" : ""}`);
+  if (r.loop) parts.push(r.park ? `Starts at ${parkLabel(r.park)}` : state.loopQuery && state.loopQuery.park ? "No car park on this loop: it starts at your pin" : "Starts at your pin");
   parts.push(`${Math.round(100 * r.totals.main / r.total)}% main roads`);
   parts.push(`${Math.round(100 * r.unpaved / r.total)}% unpaved`);
-  setStatus(parts.join(" · "));
+  setStatus(parts.join(" · ") + (r.loop && state.parkNote ? ". " + state.parkNote : ""));
+  for (const [i, li] of [...$("loop-list").children].entries()) li.firstChild.setAttribute("aria-pressed", String(r.loop && i === state.alt));
   // Look up names for pins and "My location" now, so file names are ready by the time you tap Send.
   endName("from");
-  endName("to");
+  if (!r.loop) endName("to");
 }
 
 function drawRoute() {
@@ -795,6 +1168,14 @@ function drawRoute() {
       .bindTooltip(CLASSES[r.cls].label, { sticky: true })
       .addTo(routeLayer);
   }
+  if (route.park) {
+    L.marker([route.park.lat, route.park.lng], {
+      icon: L.divIcon({ className: "", html: '<div class="pin p">P</div>', iconSize: [30, 30], iconAnchor: [15, 15] }),
+      title: parkLabel(route.park),
+    }).bindTooltip(parkLabel(route.park)).addTo(routeLayer);
+  }
+  $("drive").hidden = !route.park;
+  if (route.park) $("drive").href = driveUrl(route.park);
   map.fitBounds(L.latLngBounds(route.coords), { padding: [30, 30] });
 
   $("dist").textContent = (route.total / 1000).toFixed(1);
@@ -825,12 +1206,14 @@ function updateStops() {
       interactive: false,
     }).addTo(stopLayer);
   });
-  $("gmaps").href = googleMapsUrl(state.to, state.stops);
+  // A loop ends where it starts.
+  const end = state.route.loop ? { lat: state.route.coords[0][0], lng: state.route.coords[0][1] } : state.to;
+  $("gmaps").href = googleMapsUrl(end, state.stops);
 }
 
 $("alt").addEventListener("click", () => {
   if (!state.route) return;
-  if (state.routes.length < 2) { setStatus("No other routes found for this trip."); return; }
+  if (state.routes.length < 2) { setStatus(state.route.loop ? "Only one loop found. Tap Find more loops." : "No other routes found for this trip."); return; }
   state.alt = (state.alt + 1) % state.routes.length;
   showRoute();
 });
@@ -846,15 +1229,25 @@ $("share").addEventListener("click", async () => {
   }
 });
 
-// The saved name if this route is saved, otherwise "Start to Destination" using
-// the short place names. Kept free of network calls: iPhones only allow the
-// share sheet straight after the tap.
+// The saved name if this route is saved, otherwise "Start to Destination" (or
+// "Place 25 km loop") using the short place names. Kept free of network calls:
+// iPhones only allow the share sheet straight after the tap.
 function routeName() {
   const saved = state.route.savedId && loadSaved().find(s => s.id === state.route.savedId);
   if (saved) return saved.name;
-  const typed = which => ["Pin on map", "My location"].includes($(which).value) ? "" : $(which).value.split(",")[0].trim();
-  const short = which => state[which + "Name"] || typed(which);
-  return `${short("from") || "Start"} to ${short("to") || "Destination"}`;
+  return state.route.loop ? loopName() : `${shortName("from") || "Start"} to ${shortName("to") || "Destination"}`;
+}
+
+function shortName(which) {
+  const typed = ["Pin on map", "My location"].includes($(which).value) ? "" : $(which).value.split(",")[0].trim();
+  return state[which + "Name"] || typed;
+}
+
+// Named after the car park, or the place you searched near, or the main trail.
+function loopName() {
+  const r = state.route;
+  const place = (r.park && r.park.name) || shortName("from") || (r.via && r.via[0]) || "Bike";
+  return `${place} ${Math.round(r.total / 1000)} km loop`;
 }
 
 // Opens the phone's share sheet with the GPX file so it can go straight to Komoot or OsmAnd.
@@ -919,9 +1312,16 @@ $("save").addEventListener("click", async () => {
   $("save-form").hidden = false;
   $("save-name").value = "";
   $("save-name").placeholder = "Naming…";
-  const [a, b] = await Promise.all([endName("from"), endName("to")]);
   const taken = loadSaved().map(s => s.name);
-  if (!$("save-name").value) $("save-name").value = uniqueRouteName(a || "Start", b || "Destination", taken);
+  let name;
+  if (state.route.loop) {
+    await endName("from");
+    name = uniqueName(loopName(), taken);
+  } else {
+    const [a, b] = await Promise.all([endName("from"), endName("to")]);
+    name = uniqueRouteName(a || "Start", b || "Destination", taken);
+  }
+  if (!$("save-name").value) $("save-name").value = name;
   $("save-name").placeholder = "Route name";
   $("save-name").focus();
   $("save-name").select();
@@ -932,14 +1332,16 @@ $("save-cancel").addEventListener("click", () => { $("save-form").hidden = true;
 function confirmSave() {
   const name = $("save-name").value.trim();
   if (!name) { setStatus("Give the route a name first.", true); return; }
+  const r = state.route;
   const entry = {
     id: Date.now().toString(36),
     name,
     savedAt: new Date().toISOString(),
     from: { ...state.from, label: $("from").value, name: state.fromName },
-    to: { ...state.to, label: $("to").value, name: state.toName },
-    route: packRoute(state.route),
+    to: r.loop ? { lat: r.coords[0][0], lng: r.coords[0][1], label: "", name: null } : { ...state.to, label: $("to").value, name: state.toName },
+    route: packRoute(r),
   };
+  if (r.loop) Object.assign(entry, { kind: "loop", park: r.park || null, via: r.via || [] });
   const list = loadSaved();
   list.unshift(entry);
   if (!writeSaved(list)) return;
@@ -963,10 +1365,13 @@ $("save-confirm").addEventListener("click", confirmSave);
 $("save-name").addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); confirmSave(); } });
 
 function openSaved(entry) {
+  const loop = entry.kind === "loop";
+  setMode(loop ? "loop" : "route");
   setPoint("from", entry.from, entry.from.label, entry.from.name);
-  setPoint("to", entry.to, entry.to.label, entry.to.name);
+  if (!loop) setPoint("to", entry.to, entry.to.label, entry.to.name);
   const route = unpackRoute(entry.route);
   route.savedId = entry.id;
+  if (loop) Object.assign(route, { loop: true, park: entry.park, via: entry.via });
   state.routes = [route];
   state.alt = 0;
   showRoute();
@@ -988,7 +1393,7 @@ function renderSaved() {
     title.textContent = entry.name;
     const meta = document.createElement("small");
     const date = new Date(entry.savedAt).toLocaleDateString(undefined, { day: "numeric", month: "short" });
-    meta.textContent = `${(route.total / 1000).toFixed(1)} km · ${Math.round(100 * route.totals.main / route.total)}% main roads · saved ${date}`;
+    meta.textContent = `${(route.total / 1000).toFixed(1)} km${entry.kind === "loop" ? " loop" : ""} · ${Math.round(100 * route.totals.main / route.total)}% main roads · saved ${date}`;
     open.append(title, meta);
     open.addEventListener("click", () => openSaved(entry));
 
@@ -1089,12 +1494,11 @@ if (window.visualViewport) {
 }
 
 // Start from where the rider is, if they allow it.
+setMode(store.get("mode", "route") === "loop" ? "loop" : "route");
 locate(true);
 if (!store.get("orsKey", "")) {
   $("setup").hidden = false;
   setStatus("Paste your free OpenRouteService key above to get started.");
-} else {
-  setStatus("Search for places or tap the map to set start and destination.");
 }
 </script>
 </body>
