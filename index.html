@@ -50,6 +50,8 @@
     padding-right: max(16px, env(safe-area-inset-right, 0px));
     display: flex; flex-direction: column; gap: 14px;
   }
+  /* The panel scrolls, so its sections must keep their full height rather than squash to fit. */
+  .panel > * { flex-shrink: 0; }
   @media (min-width: 860px) {
     body { flex-direction: row; }
     #map { height: 100%; flex: 1; }
